@@ -1,0 +1,14 @@
+# Secrets, state and builds: never commit
+/data/
+.env
+*.session
+credential.bin
+creds*.json
+auth_body.json
+
+# Artifacts
+*.ipa
+/mac-tool/
+__pycache__/
+.venv/
+.DS_Store

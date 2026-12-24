@@ -1,0 +1,8 @@
+services:
+  client:
+    build: .
+    image: tfclient
+    init: true
+    volumes:
+      - ./data:/data
+    security_opt: ["no-new-privileges:true"]

@@ -1,0 +1,5 @@
+*
+!tfclient
+!patches
+!requirements.txt
+**/__pycache__

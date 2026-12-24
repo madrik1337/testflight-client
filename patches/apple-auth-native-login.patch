@@ -1,0 +1,223 @@
+diff --git a/python/apple_auth/store.py b/python/apple_auth/store.py
+index 4c5e055..7e9a972 100644
+--- a/python/apple_auth/store.py
++++ b/python/apple_auth/store.py
+@@ -146,8 +146,6 @@ class StoreClient(_StoreOwner):
+ 
+     def login(self, *, email, password=None, two_factor=None):
+         self._prepare()
+-        if self.protocol == "macos_accounts":
+-            raise ValueError("Mac Accounts requires login_with_pet()")
+         if password is None:
+             password = getpass.getpass("Apple ID password: ")
+         if two_factor is None:
+diff --git a/src/archive/ipa.cpp b/src/archive/ipa.cpp
+index 42065f9..2cb7165 100644
+--- a/src/archive/ipa.cpp
++++ b/src/archive/ipa.cpp
+@@ -234,8 +234,10 @@ normalize_ipa(const Path& source, const Path& destination, const std::string& ex
+             require(zip_file_set_external_attributes(
+                         output.get(), zip_uint64_t(added), 0, os, attributes) == 0 &&
+                         zip_file_set_mtime(output.get(), zip_uint64_t(added), stat.mtime, 0) == 0 &&
+-                        zip_set_file_compression(
+-                            output.get(), zip_uint64_t(added), ZIP_CM_DEFLATE, 6) == 0,
++                        // A deflated empty directory is two bytes long, and Go refuses to copy it.
++                        zip_set_file_compression(output.get(), zip_uint64_t(added),
++                                                 name.ends_with('/') ? ZIP_CM_STORE : ZIP_CM_DEFLATE,
++                                                 name.ends_with('/') ? 0 : 6) == 0,
+                     "Cannot preserve IPA ZIP metadata");
+             ++result.members;
+         }
+diff --git a/src/client/store.cpp b/src/client/store.cpp
+index 96a27d8..894bfa3 100644
+--- a/src/client/store.cpp
++++ b/src/client/store.cpp
+@@ -709,6 +709,158 @@ struct StoreClient::Impl {
+         pending.finish(binary(reply, "sign-sap-setup-buffer"));
+         sap = std::move(pending);
+     }
++
++    // The server registers this Mac itself: it answers a login with "SP" and a challenge.
++    void answer_challenge(const std::string& challenge, Json& cookies) {
++        const auto now = options.clock();
++        require(now >= 0 && static_cast<std::uint64_t>(now) <= UINT32_MAX,
++                "Store provisioning clock exceeds range");
++        ProvisioningSession pending(
++            unbase64(challenge), hardware, static_cast<std::uint32_t>(now), ProfileKind::store);
++        const std::string url = "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish";
++        const Json body{{"clientData", base64(pending.request())}, {"guid", identity.at("guid")}};
++        auto headers = common();
++        const auto cookie = cookie_header(cookies, url, now);
++        if (!cookie.empty()) headers["Cookie"] = cookie;
++        const auto response = send(url, &body, std::move(headers));
++        cookies_update(cookies, url, response, now);
++        require(response.status == 200,
++                "Native Store provisioning HTTP " + std::to_string(response.status));
++        const auto finished = decode_store(response.body);
++        const auto trust = binary(finished, "transportKey");
++        require(trust.size() == 16, "Invalid Store trust key");
++        Block key{};
++        std::copy(trust.begin(), trust.end(), key.begin());
++        auto completed = pending.finish(binary(finished, "settingInfo"), key);
++        storage.write("adi.pb", completed.export_file(hardware, "adi.pb"));
++        profile = std::move(completed);
++    }
++
++    static std::string native_account_id(const Json& result, const HttpResponse& response,
++                                         const Json& cookies) {
++        for (const char* key : {"dsPersonId", "dsId"}) {
++            if (result.contains(key) && !result.at(key).is_null()) return scalar(result.at(key));
++        }
++        if (result.contains("accountInfo") && result.at("accountInfo").is_object() &&
++            result.at("accountInfo").contains("dsPersonId")) {
++            return scalar(result.at("accountInfo").at("dsPersonId"));
++        }
++        const auto id = header(response, "x-dsid");
++        if (!id.empty()) return id;
++        for (const auto& cookie : cookies) {
++            if (cookie.at("name") == "X-Dsid") return cookie.at("value").get<std::string>();
++        }
++        return {};
++    }
++
++    // Password login used by the TestFlight app on a Mac, without a GrandSlam session.
++    StoreSession native_login(const std::string& email, const std::string& password,
++                              const TwoFactor& two_factor) {
++        prepare_sap();
++        std::string url = "https://auth.itunes.apple.com/auth/v1/native", code;
++        crypto::WipeOnExit wipe_code(code);
++        Json cookies = Json::array();
++        bool registered = false;
++        unsigned redirects = 0;
++        for (;;) {
++            Json payload{{"createSession", true},
++                         {"credentialSource", 2},
++                         {"guid", identity.at("guid")},
++                         {"isSilentAuthentication", false},
++                         {"password", password + code},
++                         {"rmp", "0"},
++                         {"appleId", email},
++                         {"passwordSettings", {{"free", "always"}, {"paid", "always"}}}};
++            crypto::WipeOnExit wipe_password(payload.at("password").get_ref<std::string&>());
++            auto headers = common();
++            headers["Accept"] = "*/*";
++            headers["X-Apple-Tz"] = "0";
++            std::string machine;
++            if (profile) {
++                machine = profile->machine_id_header();
++                headers["X-Apple-AMD-M"] = machine;
++                headers["X-Apple-AMD"] = profile->otp_header(time_counter(options.clock()));
++            }
++            const auto cookie = cookie_header(cookies, url, options.clock());
++            if (!cookie.empty()) headers["Cookie"] = cookie;
++            HttpRequest request{url, "POST", std::move(headers), encode_plist(payload)};
++            WipeRequest wipe_request{request};
++            request.headers["X-Apple-ActionSignature"] = base64(sap->sign(request.body));
++            const auto response = options.transport(request);
++            cookies_update(cookies, url, response, options.clock());
++            if (response.status == 302 || response.status == 307) {
++                auto next = header(response, "location");
++                require(++redirects <= 3 && !next.empty(), "Invalid native Store redirect");
++                if (next.starts_with('/') && !next.starts_with("//")) {
++                    next = "https://" + apple_url(url, true).host + next;
++                }
++                apple_url(next, true);
++                url = std::move(next);
++                continue;
++            }
++            if (response.status != 200) {
++                throw apple_auth::Error(ErrorCode::authentication,
++                                        "Native Store login HTTP " + std::to_string(response.status));
++            }
++            const auto action = header(response, "x-apple-amd-action");
++            if (!action.empty()) {
++                const auto challenge = header(response, "x-apple-amd-data");
++                require(action == "SP" && !registered && !challenge.empty(),
++                        "Native Store login: unexpected device action");
++                answer_challenge(challenge, cookies);
++                registered = true;
++                continue;
++            }
++            const auto result = decode_store(response.body);
++            require(result.is_object(), "Native Store response format invalid");
++            const auto field = [&](const char* key) {
++                const auto value = result.find(key);
++                return value == result.end() || !(value->is_string() || value->is_number_integer())
++                           ? std::string() : scalar(*value);
++            };
++            const auto failure = field("failureType"), status = field("status");
++            // Apple answers -5000 both to a wrong password and to a missing 2FA code.
++            if (code.empty() && two_factor &&
++                (failure == "-5000" || field("errorCode") == "-22947" ||
++                 field("customerMessage").find("MZFinance.BadLogin.Configurator_message") !=
++                     std::string::npos)) {
++                auto received = two_factor();
++                crypto::WipeOnExit wipe_received(received);
++                normalize_verification_code(received);
++                require(received.size() == 6 &&
++                            received.find_first_not_of("0123456789") == std::string::npos,
++                        "2FA must contain six digits");
++                code = received;
++                continue;
++            }
++            const auto numeric = !failure.empty() && failure.size() <= 10 &&
++                                 failure.find_first_not_of("-0123456789") == std::string::npos;
++            if ((!failure.empty() && failure != "0") || (!status.empty() && status != "0") ||
++                (result.contains("m-allowed") && result.at("m-allowed") == false)) {
++                throw apple_auth::Error(ErrorCode::authentication,
++                                        "Native Store login rejected" +
++                                            (numeric ? " (Apple failure " + failure + ")" : ""));
++            }
++            const auto token = field("passwordToken"), id = native_account_id(result, response, cookies);
++            require(!token.empty(), "Native Store response missing session token");
++            require(valid_store_account_id(id), "Native Store response missing account ID");
++            require(!machine.empty(), "Native Store login did not register the device");
++            auto storefront = header(response, "x-set-apple-store-front");
++            if (storefront.empty()) storefront = header(response, "x-apple-request-store-front");
++            if (storefront.empty()) storefront = header(response, "x-apple-store-front");
++            require(!storefront.empty(), "Native Store response missing storefront");
++            return StoreSession::from_plist(
++                encode_plist({{"kind", "apple-auth-store"},
++                              {"version", 1},
++                              {"protocol", protocol_name(protocol)},
++                              {"guid", identity.at("guid")},
++                              {"user_agent", common().at("User-Agent")},
++                              {"machine_id", machine},
++                              {"storefront", storefront},
++                              {"cookies", cookies},
++                              {"account", {{"dsPersonId", id}, {"passwordToken", token}}}}));
++        }
++    }
+ };
+ 
+ StoreClient::StoreClient(ClientOptions options)
+@@ -880,8 +1032,9 @@ StoreSession StoreClient::login(const std::string& email,
+                                 const std::string& password,
+                                 const TwoFactor& two_factor) {
+     require(!email.empty() && !password.empty(), "Store login requires email and password");
+-    require(impl_->protocol != StoreProtocol::macos_accounts,
+-            "Mac Store login requires an existing PET session");
++    if (impl_->protocol == StoreProtocol::macos_accounts) {
++        return impl_->native_login(email, password, two_factor);
++    }
+     impl_->provision();
+     impl_->prepare_sap();
+     auto url = impl_->bag.at("authenticateAccount").get<std::string>();
+diff --git a/src/testflight/protocol.cpp b/src/testflight/protocol.cpp
+index 2ffbf27..1d31250 100644
+--- a/src/testflight/protocol.cpp
++++ b/src/testflight/protocol.cpp
+@@ -180,9 +180,11 @@ Json create_session(const Json& context,
+                             "X-Apple-TA-Device",
+                             "X-Apple-TestFlight-iOS",
+                             "X-Apple-Rosetta-Available"}) {
+-        headers[key] = text(context.at("headers"), key);
++        const auto value = text(context.at("headers"), key);
++        if (!value.empty()) headers[key] = value;
+     }
+-    const auto& ios_compatible = headers.at("X-Apple-TestFlight-iOS");
++    const auto ios_compatible = headers.contains("X-Apple-TestFlight-iOS")
++                                    ? headers.at("X-Apple-TestFlight-iOS") : std::string("0");
+     require(!headers["User-Agent"].empty() && !headers["X-Apple-AMD-M"].empty() &&
+                 !headers["X-Apple-Store-Front"].empty() &&
+                 (ios_compatible == "0" || ios_compatible == "1"),
